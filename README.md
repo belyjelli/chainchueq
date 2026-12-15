@@ -13,7 +13,7 @@ Go MCP (stdio) worker + local HTTP JSON-RPC gateway for multi-chain EVM JSON-RPC
 ## Build
 
 ```sh
-cd /path/to/chaincheck   # or your clone path
+cd /path/to/chaincheck   # your clone path
 go build -o chaincheck-mcp .
 # or: make build
 ```
