@@ -6,6 +6,7 @@ chaincheck-mcp
 
 # Runtime cache / local chainlist data
 chains_cache.json
+custom_endpoints.json
 cache/
 *.log
 

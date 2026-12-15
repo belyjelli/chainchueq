@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
 	"net/http"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,6 +20,7 @@ import (
 type Endpoint struct {
 	URL            string    `json:"url"`
 	Tracking       string    `json:"tracking,omitempty"`
+	Custom         bool      `json:"custom,omitempty"`
 	Failures       int       `json:"failures"`
 	Successes      int       `json:"successes"`
 	LastError      string    `json:"last_error,omitempty"`
@@ -33,25 +36,33 @@ type ChainState struct {
 	StartIdx    int
 	LatestBlock string
 	LastChecked time.Time
+	Custom      bool
 }
 
 type ChainStore struct {
-	mu        sync.Mutex
-	chains    map[int]*ChainState
-	order     []int
-	cachePath string
-	fetchedAt time.Time
-	source    string
-	timeout   time.Duration
+	mu           sync.Mutex
+	chains       map[int]*ChainState
+	order        []int
+	cachePath    string
+	customPath   string
+	custom       map[int][]CustomEndpoint
+	customChains map[int]CustomChainMeta
+	fetchedAt    time.Time
+	source       string
+	timeout      time.Duration
 }
 
-func NewChainStore(chains []Chain, cachePath string, fetchedAt time.Time, source string, timeout time.Duration) *ChainStore {
+func NewChainStore(chains []Chain, cachePath, customPath string, fetchedAt time.Time, source string, timeout time.Duration) *ChainStore {
+	custom, customChains := loadCustomEndpoints(customPath)
 	s := &ChainStore{
-		chains:    make(map[int]*ChainState, len(chains)),
-		cachePath: cachePath,
-		fetchedAt: fetchedAt,
-		source:    source,
-		timeout:   timeout,
+		chains:       make(map[int]*ChainState, len(chains)),
+		cachePath:    cachePath,
+		customPath:   customPath,
+		custom:       custom,
+		customChains: customChains,
+		fetchedAt:    fetchedAt,
+		source:       source,
+		timeout:      timeout,
 	}
 	s.setChains(chains)
 	return s
@@ -76,6 +87,11 @@ func (s *ChainStore) setChains(chains []Chain) {
 		m[c.ChainID] = st
 		order = append(order, c.ChainID)
 	}
+	s.applyCustomEndpoints(m)
+	order = order[:0]
+	for cid := range m {
+		order = append(order, cid)
+	}
 	sort.Ints(order)
 	s.chains = m
 	s.order = order
@@ -93,11 +109,15 @@ func (s *ChainStore) Refresh() (int, time.Time, string, error) {
 	if err != nil {
 		return 0, time.Time{}, "", err
 	}
+	custom, customChains := loadCustomEndpoints(s.customPath)
 	s.mu.Lock()
-	if changed {
+	customChanged := !reflect.DeepEqual(s.custom, custom) || !reflect.DeepEqual(s.customChains, customChains)
+	if customChanged {
+		s.custom = custom
+		s.customChains = customChains
+	}
+	if changed || customChanged {
 		s.setChains(chains)
-	} else {
-		// still chain list unchanged, keep state
 	}
 	s.fetchedAt = fetchedAt
 	s.source = source
@@ -119,6 +139,17 @@ type jsonRPCError struct {
 	Data    interface{} `json:"data,omitempty"`
 }
 
+// rpcAppError marks an application-level JSON-RPC error (e.g. execution reverted).
+// It proves the endpoint is reachable, so callers must not penalize/rotate it.
+type rpcAppError struct {
+	Code    int
+	Message string
+}
+
+func (e *rpcAppError) Error() string {
+	return fmt.Sprintf("RPC error %d: %s", e.Code, e.Message)
+}
+
 type jsonRPCResponse struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id"`
@@ -134,13 +165,13 @@ type RPCAttempt struct {
 }
 
 type RPCResult struct {
-	Result       json.RawMessage `json:"result"`
-	Endpoint     string          `json:"endpoint"`
-	ChainID      int             `json:"chain_id"`
-	ChainName    string          `json:"chain_name"`
-	LatencyMs    int64           `json:"latency_ms"`
-	Attempts     int             `json:"attempts"`
-	AttemptLog   []RPCAttempt    `json:"attempt_log,omitempty"`
+	Result     json.RawMessage `json:"result"`
+	Endpoint   string          `json:"endpoint"`
+	ChainID    int             `json:"chain_id"`
+	ChainName  string          `json:"chain_name"`
+	LatencyMs  int64           `json:"latency_ms"`
+	Attempts   int             `json:"attempts"`
+	AttemptLog []RPCAttempt    `json:"attempt_log,omitempty"`
 }
 
 func doRPCOnce(ctx context.Context, client *http.Client, url, method string, params any) (json.RawMessage, error) {
@@ -180,6 +211,12 @@ func doRPCOnce(ctx context.Context, client *http.Client, url, method string, par
 		return nil, fmt.Errorf("invalid JSON-RPC response: %v (%s)", err, snippet)
 	}
 	if r.Error != nil {
+		lc := strings.ToLower(r.Error.Message)
+		if r.Error.Code == 3 || strings.Contains(lc, "revert") || r.Error.Code == -32602 {
+			return nil, &rpcAppError{Code: r.Error.Code, Message: r.Error.Message}
+		}
+		// Endpoint-specific rejection (range limit, rate limit, unsupported method, auth, etc.):
+		// treat as a transport failure so Call rotates to another endpoint.
 		return nil, fmt.Errorf("RPC error %d: %s", r.Error.Code, r.Error.Message)
 	}
 	if len(r.Result) == 0 {
@@ -286,6 +323,29 @@ func (s *ChainStore) Call(chainID int, method string, params any, timeout time.D
 				AttemptLog: attemptLog,
 			}, nil
 		}
+		var appErr *rpcAppError
+		if errors.As(err, &appErr) {
+			// Endpoint is healthy; the call itself reverted/rejected.
+			// s.mu is already held from the check above.
+			c.ep.Successes++
+			c.ep.Failures = 0
+			c.ep.ConsecutiveErr = 0
+			c.ep.LastError = ""
+			c.ep.LastLatencyMs = lat
+			c.ep.LastSuccess = time.Now().UTC()
+			c.ep.CooldownUntil = time.Time{}
+			st.StartIdx = (c.index + 1) % n
+			s.mu.Unlock()
+			attemptLog = append(attemptLog, RPCAttempt{URL: c.ep.URL, OK: true, LatencyMs: lat, Error: appErr.Error()})
+			return &RPCResult{
+				ChainID:    chainID,
+				ChainName:  st.Chain.Name,
+				Endpoint:   c.ep.URL,
+				LatencyMs:  lat,
+				Attempts:   len(attemptLog),
+				AttemptLog: attemptLog,
+			}, appErr
+		}
 		lastErr = err
 		c.ep.Failures++
 		c.ep.ConsecutiveErr++
@@ -308,13 +368,13 @@ func (s *ChainStore) Call(chainID int, method string, params any, timeout time.D
 }
 
 type ProbeResult struct {
-	URL        string `json:"url"`
-	Tracking   string `json:"tracking,omitempty"`
-	OK         bool   `json:"ok"`
-	LatencyMs  int64  `json:"latency_ms"`
-	Block      string `json:"block,omitempty"`
-	ChainIDOK  bool   `json:"chain_id_ok"`
-	Error      string `json:"error,omitempty"`
+	URL       string `json:"url"`
+	Tracking  string `json:"tracking,omitempty"`
+	OK        bool   `json:"ok"`
+	LatencyMs int64  `json:"latency_ms"`
+	Block     string `json:"block,omitempty"`
+	ChainIDOK bool   `json:"chain_id_ok"`
+	Error     string `json:"error,omitempty"`
 }
 
 func probeEndpoint(ctx context.Context, ep *Endpoint, expectedChainID int, timeout time.Duration) ProbeResult {
@@ -456,17 +516,17 @@ func (s *ChainStore) CheckChain(chainID int, all bool, probeCount int, reset boo
 	}
 	s.mu.Unlock()
 	return map[string]any{
-		"chain_id":       chainID,
-		"chain_name":     st.Chain.Name,
-		"ok":             healthy > 0,
-		"healthy_count":  healthy,
-		"checked_count":  len(results),
+		"chain_id":        chainID,
+		"chain_name":      st.Chain.Name,
+		"ok":              healthy > 0,
+		"healthy_count":   healthy,
+		"checked_count":   len(results),
 		"total_endpoints": n,
-		"latest_block":   bestBlock,
-		"max_latency_ms": maxLatency,
-		"reset":          reset,
-		"endpoints":      results,
-		"checked_at":     time.Now().UTC().Format(time.RFC3339),
+		"latest_block":    bestBlock,
+		"max_latency_ms":  maxLatency,
+		"reset":           reset,
+		"endpoints":       results,
+		"checked_at":      time.Now().UTC().Format(time.RFC3339),
 	}, nil
 }
 

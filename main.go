@@ -9,6 +9,7 @@ import (
 	"log"
 	"math/big"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -18,13 +19,14 @@ const serverVersion = "1.0.0"
 
 var store *ChainStore
 
-func main() {
-	log.SetFlags(log.LstdFlags)
-	log.SetOutput(os.Stderr)
-
+func initStore() {
 	cachePath := os.Getenv("CHAINCHECK_CACHE")
 	if cachePath == "" {
 		cachePath = "chains_cache.json"
+	}
+	customPath := os.Getenv("CHAINCHECK_CUSTOM_RPCS")
+	if customPath == "" {
+		customPath = filepath.Join(filepath.Dir(cachePath), "custom_endpoints.json")
 	}
 	timeoutSec := 15
 	if v := os.Getenv("CHAINCHECK_TIMEOUT_SECONDS"); v != "" {
@@ -37,8 +39,21 @@ func main() {
 		log.Printf("failed to load chainlist: %v", err)
 		chains = []Chain{}
 	}
-	store = NewChainStore(chains, cachePath, fetchedAt, source, time.Duration(timeoutSec)*time.Second)
-	log.Printf("chaincheck started: %d chains, cache=%s source=%s fetched_at=%s", len(chains), cachePath, source, fetchedAt.Format(time.RFC3339))
+	store = NewChainStore(chains, cachePath, customPath, fetchedAt, source, time.Duration(timeoutSec)*time.Second)
+	log.Printf("chaincheck started: %d chains, cache=%s custom_rpcs=%s source=%s fetched_at=%s", len(chains), cachePath, customPath, source, fetchedAt.Format(time.RFC3339))
+}
+
+func main() {
+	log.SetFlags(log.LstdFlags)
+	log.SetOutput(os.Stderr)
+
+	if len(os.Args) > 1 && os.Args[1] == "serve" {
+		if err := runServe(os.Args[2:]); err != nil {
+			log.Fatalf("serve: %v", err)
+		}
+		return
+	}
+	initStore()
 
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 1024*1024), 32*1024*1024)
@@ -162,16 +177,70 @@ func toolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"chain_id":             map[string]any{"type": "integer", "description": "EVM chain id (e.g. 56 for BSC, 1 for Ethereum)"},
-					"include_rpc_details":  map[string]any{"type": "boolean", "description": "Include per-endpoint health state (default true)"},
+					"chain_id":            map[string]any{"type": "integer", "description": "EVM chain id (e.g. 56 for BSC, 1 for Ethereum)"},
+					"include_rpc_details": map[string]any{"type": "boolean", "description": "Include per-endpoint health state (default true)"},
 				},
 				"required": []string{"chain_id"},
 			},
 		},
 		{
 			"name":        "refresh_chains",
-			"description": "Force-refresh the Chainlist JSON from https://chainlist.org/rpcs.json and rebuild the endpoint list.",
+			"description": "Force-refresh the Chainlist JSON from https://chainlist.org/rpcs.json and rebuild the endpoint list. Custom endpoints added with add_rpc_endpoint are preserved.",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			"name":        "add_rpc_endpoint",
+			"description": "Add one or more custom HTTP(S) RPC endpoints for a chain (e.g. a private/paid provider URL). Stored in a separate extras file (custom_endpoints.json, NOT rpcs.json/chains_cache.json), preserved across restarts and refresh_chains, and included in normal rotation/health tracking. Also works for chain ids not present in Chainlist; pass chain_name/native_symbol/native_decimals to label them. By default each endpoint is probed with eth_chainId (must match chain_id) and eth_blockNumber before being added.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"chain_id":        map[string]any{"type": "integer", "description": "EVM chain id (Chainlist chain or custom chain)"},
+					"url":             map[string]any{"type": "string", "description": "Single custom RPC endpoint URL (http:// or https://)"},
+					"urls":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Multiple custom RPC endpoint URLs"},
+					"verify":          map[string]any{"type": "boolean", "description": "Probe each endpoint (chain id + block number) before adding (default true)"},
+					"chain_name":      map[string]any{"type": "string", "description": "Optional name for a chain not present in Chainlist"},
+					"native_symbol":   map[string]any{"type": "string", "description": "Optional native currency symbol for a custom chain (default ETH)"},
+					"native_decimals": map[string]any{"type": "integer", "description": "Optional native currency decimals for a custom chain (default 18)"},
+					"is_testnet":      map[string]any{"type": "boolean", "description": "Optional testnet flag for a custom chain"},
+				},
+				"required": []string{"chain_id"},
+			},
+		},
+		{
+			"name":        "list_custom_rpc_endpoints",
+			"description": "List custom/extra RPC endpoints managed outside rpcs.json (all chains, or filter by chain_id), including the extras file path, chain source, and live health/cooldown state.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"chain_id": map[string]any{"type": "integer", "description": "Optional EVM chain id filter"},
+				},
+			},
+		},
+		{
+			"name":        "update_rpc_endpoint",
+			"description": "Replace the URL of a custom RPC endpoint managed outside rpcs.json. Optionally probes the new URL first (chain id + block number), resets its health state after update, and persists atomically.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"chain_id": map[string]any{"type": "integer", "description": "EVM chain id"},
+					"url":      map[string]any{"type": "string", "description": "Existing custom endpoint URL to replace"},
+					"new_url":  map[string]any{"type": "string", "description": "New custom endpoint URL"},
+					"verify":   map[string]any{"type": "boolean", "description": "Probe new URL before applying (default true)"},
+				},
+				"required": []string{"chain_id", "url", "new_url"},
+			},
+		},
+		{
+			"name":        "remove_rpc_endpoint",
+			"description": "Remove a custom RPC endpoint (previously added with add_rpc_endpoint) from a chain. Built-in Chainlist endpoints cannot be removed. For a custom-only chain, removing its last endpoint also removes that synthetic chain.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"chain_id": map[string]any{"type": "integer", "description": "EVM chain id"},
+					"url":      map[string]any{"type": "string", "description": "Custom RPC endpoint URL to remove"},
+				},
+				"required": []string{"chain_id", "url"},
+			},
 		},
 		{
 			"name":        "check_chain",
@@ -221,14 +290,14 @@ func toolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"chain_id":  map[string]any{"type": "integer"},
-					"to":        map[string]any{"type": "string", "description": "Contract address"},
-					"data":      map[string]any{"type": "string", "description": "Raw calldata hex (0x...)"},
-					"method":    map[string]any{"type": "string", "description": "Solidity function signature, e.g. balanceOf(address)"},
-					"args":      map[string]any{"type": "array", "description": "Arguments for method signature"},
-					"outputs":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional ABI output types, e.g. ['uint256'] or ['address','uint256']"},
-					"from":      map[string]any{"type": "string", "description": "Optional from address"},
-					"block":     map[string]any{"description": "Block number or tag (default 'latest')"},
+					"chain_id": map[string]any{"type": "integer"},
+					"to":       map[string]any{"type": "string", "description": "Contract address"},
+					"data":     map[string]any{"type": "string", "description": "Raw calldata hex (0x...)"},
+					"method":   map[string]any{"type": "string", "description": "Solidity function signature, e.g. balanceOf(address)"},
+					"args":     map[string]any{"type": "array", "description": "Arguments for method signature"},
+					"outputs":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional ABI output types, e.g. ['uint256'] or ['address','uint256']"},
+					"from":     map[string]any{"type": "string", "description": "Optional from address"},
+					"block":    map[string]any{"description": "Block number or tag (default 'latest')"},
 				},
 				"required": []string{"chain_id", "to"},
 			},
@@ -415,15 +484,15 @@ func dispatchTool(name string, args map[string]any) (string, error) {
 			total++
 			if len(out) < limit {
 				out = append(out, map[string]any{
-					"chain_id":     c.ChainID,
-					"name":         c.Name,
-					"chain":        c.Chain,
-					"short_name":   c.ShortName,
-					"chain_slug":   c.ChainSlug,
-					"is_testnet":   c.IsTestnet,
-					"rpc_count":    len(st.Endpoints),
-					"native":       c.NativeCurrency,
-					"tvl":          c.TVL,
+					"chain_id":   c.ChainID,
+					"name":       c.Name,
+					"chain":      c.Chain,
+					"short_name": c.ShortName,
+					"chain_slug": c.ChainSlug,
+					"is_testnet": c.IsTestnet,
+					"rpc_count":  len(st.Endpoints),
+					"native":     c.NativeCurrency,
+					"tvl":        c.TVL,
 				})
 			}
 		}
@@ -454,27 +523,28 @@ func dispatchTool(name string, args map[string]any) (string, error) {
 			}
 		}
 		res := map[string]any{
-			"chain_id":         st.Chain.ChainID,
-			"name":             st.Chain.Name,
-			"chain":            st.Chain.Chain,
-			"short_name":       st.Chain.ShortName,
-			"chain_slug":       st.Chain.ChainSlug,
-			"native_currency":  st.Chain.NativeCurrency,
-			"is_testnet":       st.Chain.IsTestnet,
-			"info_url":         st.Chain.InfoURL,
-			"explorers":        st.Chain.Explorers,
-			"rpc_count":        len(st.Endpoints),
-			"latest_block":     st.LatestBlock,
-			"last_checked":     st.LastChecked,
-			"endpoint_health":  map[string]any{"healthy": healthy, "failed": failed, "cooling_down": cooling},
-			"fetched_at":       store.fetchedAt,
-			"chains_source":    store.source,
+			"chain_id":        st.Chain.ChainID,
+			"name":            st.Chain.Name,
+			"chain":           st.Chain.Chain,
+			"short_name":      st.Chain.ShortName,
+			"chain_slug":      st.Chain.ChainSlug,
+			"native_currency": st.Chain.NativeCurrency,
+			"is_testnet":      st.Chain.IsTestnet,
+			"info_url":        st.Chain.InfoURL,
+			"explorers":       st.Chain.Explorers,
+			"rpc_count":       len(st.Endpoints),
+			"latest_block":    st.LatestBlock,
+			"last_checked":    st.LastChecked,
+			"endpoint_health": map[string]any{"healthy": healthy, "failed": failed, "cooling_down": cooling},
+			"fetched_at":      store.fetchedAt,
+			"chains_source":   store.source,
+			"custom_chain":    st.Custom,
 		}
 		if details {
 			eps := make([]map[string]any, 0, len(st.Endpoints))
 			for _, ep := range st.Endpoints {
 				eps = append(eps, map[string]any{
-					"url": ep.URL, "tracking": ep.Tracking, "successes": ep.Successes,
+					"url": ep.URL, "tracking": ep.Tracking, "custom": ep.Custom, "successes": ep.Successes,
 					"consecutive_errors": ep.ConsecutiveErr, "last_error": ep.LastError,
 					"last_latency_ms": ep.LastLatencyMs, "last_success": ep.LastSuccess,
 					"cooldown_until": ep.CooldownUntil,
@@ -491,6 +561,93 @@ func dispatchTool(name string, args map[string]any) (string, error) {
 			return "", err
 		}
 		return jsonText(map[string]any{"ok": true, "chains": n, "fetched_at": fetchedAt.Format(time.RFC3339), "source": source}), nil
+
+	case "add_rpc_endpoint":
+		cid, err := argInt(args, "chain_id", 0)
+		if err != nil || cid == 0 {
+			return "", fmt.Errorf("chain_id is required")
+		}
+		var urls []string
+		if u := argString(args, "url"); u != "" {
+			urls = append(urls, u)
+		}
+		if v, ok := args["urls"]; ok && v != nil {
+			arr, ok := v.([]any)
+			if !ok {
+				return "", fmt.Errorf("urls must be an array")
+			}
+			for _, x := range arr {
+				urls = append(urls, fmt.Sprintf("%v", x))
+			}
+		}
+		if len(urls) == 0 {
+			return "", fmt.Errorf("url or urls is required")
+		}
+		verify := argBool(args, "verify", true)
+		meta := &CustomChainInput{
+			Name:      argString(args, "chain_name"),
+			Symbol:    argString(args, "native_symbol"),
+			Decimals:  18,
+			IsTestnet: argBool(args, "is_testnet", false),
+		}
+		if v, err := argInt(args, "native_decimals", 18); err == nil && v > 0 {
+			meta.Decimals = v
+		}
+		results, err := store.AddRPCEndpoints(cid, urls, verify, meta)
+		if err != nil {
+			return "", err
+		}
+		added := 0
+		for _, r := range results {
+			if r.Added {
+				added++
+			}
+		}
+		return jsonText(map[string]any{
+			"ok": added > 0, "chain_id": cid, "added_count": added,
+			"requested_count": len(urls), "verified": verify,
+			"source_file": store.customPath, "results": results,
+		}), nil
+
+	case "list_custom_rpc_endpoints":
+		cid, _ := argInt(args, "chain_id", 0)
+		items := store.ListCustomEndpoints(cid)
+		return jsonText(map[string]any{
+			"ok": true, "chain_id": cid, "count": len(items),
+			"source_file": store.customPath, "endpoints": items,
+		}), nil
+
+	case "update_rpc_endpoint":
+		cid, err := argInt(args, "chain_id", 0)
+		if err != nil || cid == 0 {
+			return "", fmt.Errorf("chain_id is required")
+		}
+		oldURL := argString(args, "url")
+		newURL := argString(args, "new_url")
+		if oldURL == "" || newURL == "" {
+			return "", fmt.Errorf("url and new_url are required")
+		}
+		verify := argBool(args, "verify", true)
+		res, err := store.UpdateRPCEndpoint(cid, oldURL, newURL, verify)
+		if err != nil {
+			return "", err
+		}
+		return jsonText(res), nil
+
+	case "remove_rpc_endpoint":
+		cid, err := argInt(args, "chain_id", 0)
+		if err != nil || cid == 0 {
+			return "", fmt.Errorf("chain_id is required")
+		}
+		u := argString(args, "url")
+		if u == "" {
+			return "", fmt.Errorf("url is required")
+		}
+		res, err := store.RemoveRPCEndpoint(cid, u)
+		if err != nil {
+			return "", err
+		}
+		return jsonText(res), nil
 
 	case "check_chain", "reconnect_chain":
 		cid, err := argInt(args, "chain_id", 0)
@@ -573,9 +730,13 @@ func dispatchTool(name string, args map[string]any) (string, error) {
 					return "", fmt.Errorf("args must be an array")
 				}
 			}
-			data, err = encodeABI(method, callArgs)
-			if err != nil {
-				return "", err
+			if strings.HasPrefix(method, "0x") && !strings.Contains(method, "(") {
+				data = method
+			} else {
+				data, err = encodeABI(method, callArgs)
+				if err != nil {
+					return "", err
+				}
 			}
 		}
 		callObj := map[string]any{"to": to, "data": data}

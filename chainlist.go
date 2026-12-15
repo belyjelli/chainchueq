@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -45,9 +46,9 @@ type Chain struct {
 	ENS            *struct {
 		Registry string `json:"registry"`
 	} `json:"ens,omitempty"`
-	Features []any  `json:"features,omitempty"`
-	Faucets  any    `json:"faucets,omitempty"`
-	Icon     any    `json:"icon,omitempty"`
+	Features []any `json:"features,omitempty"`
+	Faucets  any   `json:"faucets,omitempty"`
+	Icon     any   `json:"icon,omitempty"`
 }
 
 type chainCache struct {
@@ -120,16 +121,37 @@ func loadChainCache(path string, maxAge time.Duration, force bool) ([]Chain, tim
 	return chains, c.FetchedAt, chainsSourceURL, true, nil
 }
 
+func normalizeRPCURL(raw string) (string, error) {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return "", fmt.Errorf("empty URL")
+	}
+	low := strings.ToLower(u)
+	if strings.Contains(u, "${") || strings.Contains(u, "<") {
+		return "", fmt.Errorf("URL contains unresolved template characters")
+	}
+	if strings.HasPrefix(low, "wss://") || strings.HasPrefix(low, "ws://") {
+		return "", fmt.Errorf("websocket URLs are not supported (use http:// or https://)")
+	}
+	if !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") {
+		return "", fmt.Errorf("URL must start with http:// or https://")
+	}
+	parsed, err := url.Parse(u)
+	if err != nil {
+		return "", fmt.Errorf("invalid URL: %v", err)
+	}
+	if parsed.Host == "" {
+		return "", fmt.Errorf("URL is missing host")
+	}
+	return u, nil
+}
+
 func cleanRPCs(rpcs []RPCInfo) []RPCInfo {
 	seen := make(map[string]bool, len(rpcs))
 	out := make([]RPCInfo, 0, len(rpcs))
 	for _, r := range rpcs {
-		u := strings.TrimSpace(r.URL)
-		low := strings.ToLower(u)
-		if u == "" || strings.Contains(u, "${") || strings.HasPrefix(low, "wss://") || strings.HasPrefix(low, "ws://") || strings.Contains(u, "<") {
-			continue
-		}
-		if !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") {
+		u, err := normalizeRPCURL(r.URL)
+		if err != nil {
 			continue
 		}
 		if seen[u] {
