@@ -1,0 +1,21 @@
+# Build artifacts
+chaincheck-mcp
+*.exe
+*.test
+*.out
+
+# Runtime cache / local chainlist data
+chains_cache.json
+cache/
+*.log
+
+# Local environment / secrets
+.env
+.env.*
+*.key
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
